@@ -1,0 +1,239 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: #ffffff;
+  color: #000000;
+  font-family: Arial, 'Helvetica Neue', 'Inter', sans-serif;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  user-select: none;
+}
+
+/* Full-viewport single-screen canvas mirroring Figma Slide 4:3 - 8 (1920 x 1080) */
+.s8-page {
+  width: 100vw;
+  height: 100vh;
+  background: #ffffff;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  padding: clamp(22px, 3.8vh, 52px) clamp(28px, 5.2vw, 100px) clamp(22px, 3.8vh, 46px);
+  gap: clamp(8px, 1.4vh, 18px);
+}
+
+/* ==================== TOP TITLE ==================== */
+.s8-header {
+  text-align: center;
+  line-height: 1.12;
+  pointer-events: none;
+}
+
+.s8-title-bold {
+  margin: 0;
+  font-size: clamp(22px, 2.2vw, 32px);
+  font-weight: 700;
+  color: #000000;
+}
+
+.s8-title-regular {
+  margin: 2px 0 0;
+  font-size: clamp(22px, 2.2vw, 32px);
+  font-weight: 400;
+  color: #000000;
+}
+
+/* ==================== MAIN 3-COLUMN STAGE ==================== */
+.s8-stage {
+  display: grid;
+  grid-template-columns: minmax(250px, 22.5%) minmax(0, 1fr) minmax(250px, 22.5%);
+  align-items: center;
+  gap: clamp(16px, 2.5vw, 44px);
+  min-height: 0;
+}
+
+.s8-col {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: clamp(20px, 4.2vh, 54px);
+  pointer-events: none;
+}
+
+.s8-mech {
+  display: flex;
+  flex-direction: column;
+}
+
+.s8-mech-title {
+  margin: 0 0 8px;
+  font-size: clamp(16px, 1.15vw, 20px);
+  font-weight: 700;
+  color: #000000;
+  line-height: 1.2;
+}
+
+.s8-mech-desc {
+  margin: 0 0 clamp(10px, 1.8vh, 18px);
+  font-size: clamp(12px, 0.88vw, 16px);
+  font-weight: 400;
+  line-height: 1.32;
+  color: #000000;
+}
+
+.s8-wave-wrap {
+  width: 100%;
+}
+
+.s8-wave-img {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 19vh;
+  object-fit: contain;
+}
+
+.s8-rev-axis {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 5px;
+  font-size: 10px;
+  font-weight: 400;
+  color: #000000;
+  line-height: 1;
+}
+
+/* ==================== CENTER 3D MODEL VIEWPORT ==================== */
+.s8-center-3d {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.s8-viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+}
+
+.s8-viewport:active {
+  cursor: grabbing;
+}
+
+.s8-loader {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #ffffff;
+}
+
+.s8-loader img {
+  height: 82%;
+  width: auto;
+  object-fit: contain;
+  opacity: 0.45;
+}
+
+/* ==================== BOTTOM SPEED SLIDER (FIGMA 4114:83..91) ==================== */
+.s8-footer {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding-top: 4px;
+}
+
+.s8-slider-hit {
+  position: relative;
+  width: min(528px, 42vw);
+  min-width: 260px;
+  height: 31px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  touch-action: none;
+  outline: none;
+}
+
+.s8-slider-hit:focus-visible .s8-slider-thumb {
+  box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px #000000;
+}
+
+.s8-slider-track {
+  width: 100%;
+  height: 13px;
+  background: #ffffff;
+  border: 1px solid #000000;
+  border-radius: 15.5px;
+}
+
+.s8-slider-thumb {
+  position: absolute;
+  top: 0;
+  width: 69px;
+  height: 31px;
+  background: #bfbfbf;
+  border: 1px solid #000000;
+  border-radius: 15.5px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: ew-resize;
+  transition: background-color 0.12s ease;
+}
+
+.s8-slider-thumb:hover {
+  background: #b3b3b3;
+}
+
+.s8-thumb-groove {
+  width: 1px;
+  height: 13px;
+  background: #d9d9d9;
+  pointer-events: none;
+}
+
+/* Responsive fallback for narrow screens */
+@media (max-width: 960px) {
+  html,
+  body,
+  #root {
+    overflow: auto;
+    height: auto;
+  }
+
+  .s8-page {
+    height: auto;
+    min-height: 100vh;
+    padding: 28px 20px 36px;
+    gap: 24px;
+  }
+
+  .s8-stage {
+    grid-template-columns: 1fr;
+    gap: 28px;
+  }
+
+  .s8-center-3d {
+    order: -1;
+    height: 460px;
+  }
+
+  .s8-slider-hit {
+    width: min(460px, 88vw);
+  }
+}
