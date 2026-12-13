@@ -42,7 +42,6 @@ export default function App() {
   const rpm = speedNorm <= 0.005 ? 0 : 2 + speedNorm * 13;
 
   useEffect(() => {
-    soundEngine.setMode('real');
     return () => {
       soundEngine.dispose();
     };
@@ -51,9 +50,11 @@ export default function App() {
   const handleSpeedChange = (next: number) => {
     setSpeedNorm(next);
     if (next <= 0.005) {
+      soundEngine.setRpm(0);
       soundEngine.setRunning(false);
     } else {
       const targetRpm = 2 + next * 13;
+      soundEngine.unlock();
       soundEngine.setRpm(targetRpm);
       soundEngine.setRunning(true);
     }

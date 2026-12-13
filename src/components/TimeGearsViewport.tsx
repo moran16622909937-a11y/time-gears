@@ -503,6 +503,7 @@ export const TimeGearsViewport: React.FC<TimeGearsViewportProps> = ({
 
       const targetRpm = rpmRef.current;
       smoothSpeed += (targetRpm - smoothSpeed) * Math.min(1, dt * 6);
+      soundEngine.updateMotion(smoothSpeed);
 
       const omegaCenter = smoothSpeed > 0.02 ? (smoothSpeed / 60) * Math.PI * 2 : 0;
       const omegaCorner = omegaCenter * GEAR_RATIO;
@@ -520,8 +521,6 @@ export const TimeGearsViewport: React.FC<TimeGearsViewportProps> = ({
         if (blGear) blGear.rotation.z = -cornerAngle;
         if (brGear) brGear.rotation.z = -cornerAngle;
 
-        soundEngine.step(dt);
-
         // Bottom-Left: Rolling Tube (2x / rev, crisp gravity slide inside glass tube)
         const tubeGravityAccel = 6.2 * Math.sin(cornerAngle);
         ballVel += tubeGravityAccel * dt;
@@ -530,24 +529,29 @@ export const TimeGearsViewport: React.FC<TimeGearsViewportProps> = ({
 
         if (ballX >= TUBE_HALF) {
           ballX = TUBE_HALF;
-          if (lastHitSide !== 1 && Math.abs(ballVel) > 0.08) {
+          const impact = Math.abs(ballVel);
+          if (lastHitSide !== 1 && impact > 0.08) {
             lastHitSide = 1;
-            soundEngine.triggerRollingTube();
+            soundEngine.triggerRollingTube(impact);
           }
           ballVel = -ballVel * 0.22;
         } else if (ballX <= -TUBE_HALF) {
           ballX = -TUBE_HALF;
-          if (lastHitSide !== -1 && Math.abs(ballVel) > 0.08) {
+          const impact = Math.abs(ballVel);
+          if (lastHitSide !== -1 && impact > 0.08) {
             lastHitSide = -1;
-            soundEngine.triggerRollingTube();
+            soundEngine.triggerRollingTube(impact);
           }
           ballVel = -ballVel * 0.22;
         } else if (Math.abs(ballX) < TUBE_HALF * 0.4) {
           lastHitSide = 0;
         }
+        soundEngine.updateTubeRoll(Math.abs(ballVel));
         if (blBall) {
           blBall.position.x = ballX;
         }
+      } else {
+        soundEngine.updateTubeRoll(0);
       }
 
       // Bottom-Right Ratcheted Bells: exact 360-deg CAD flush-contact lift + crisp gravity drop onto valley
@@ -578,7 +582,7 @@ export const TimeGearsViewport: React.FC<TimeGearsViewportProps> = ({
               brOmega = Math.min(3.8, impact * 0.24);
               if (brHitCooldown <= 0) {
                 brHitCooldown = 0.075;
-                soundEngine.triggerRatchetBell();
+                soundEngine.triggerRatchetBell(impact);
               }
             } else {
               brOmega = Math.max(0, brOmega);
@@ -606,9 +610,15 @@ export const TimeGearsViewport: React.FC<TimeGearsViewportProps> = ({
 
         const minBallSep = BALL_R * 2.02;
         const minBallSepSq = minBallSep * minBallSep;
+        let maxStirImpact = 0;
+        let stirWasBlade = false;
 
         for (let sub = 0; sub < BALL_SUBSTEPS; sub++) {
-          for (let i = 0; i < bellParticles.length; i++) {
+          if (maxStirImpact > 0.14) {
+          soundEngine.triggerStirringCollision(maxStirImpact, stirWasBlade);
+        }
+
+        for (let i = 0; i < bellParticles.length; i++) {
             const p = bellParticles[i];
             p.vy -= 9.81 * bDt;
             p.vx *= 0.9994;
@@ -659,6 +669,11 @@ export const TimeGearsViewport: React.FC<TimeGearsViewportProps> = ({
                   const rvn = rvx * nx + rvy * ny;
 
                   if (rvn < 0) {
+                    const hitSpeed = -rvn;
+                    if (hitSpeed > 0.14 && hitSpeed > maxStirImpact) {
+                      maxStirImpact = hitSpeed;
+                      stirWasBlade = true;
+                    }
                     const restitution = 0.28;
                     p.vx -= (1 + restitution) * rvn * nx;
                     p.vy -= (1 + restitution) * rvn * ny;
@@ -682,6 +697,9 @@ export const TimeGearsViewport: React.FC<TimeGearsViewportProps> = ({
               p.y = ny * maxR;
               const vn = p.vx * nx + p.vy * ny;
               if (vn > 0) {
+                if (vn > 0.16 && vn > maxStirImpact) {
+                  maxStirImpact = vn;
+                }
                 p.vx -= 1.26 * vn * nx;
                 p.vy -= 1.26 * vn * ny;
               }
@@ -698,7 +716,11 @@ export const TimeGearsViewport: React.FC<TimeGearsViewportProps> = ({
             }
           }
 
-          for (let i = 0; i < bellParticles.length; i++) {
+          if (maxStirImpact > 0.14) {
+          soundEngine.triggerStirringCollision(maxStirImpact, stirWasBlade);
+        }
+
+        for (let i = 0; i < bellParticles.length; i++) {
             for (let j = i + 1; j < bellParticles.length; j++) {
               const a = bellParticles[i];
               const b = bellParticles[j];
@@ -717,6 +739,10 @@ export const TimeGearsViewport: React.FC<TimeGearsViewportProps> = ({
 
                 const rvn = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
                 if (rvn < 0) {
+                  const hitSpeed = -rvn;
+                  if (hitSpeed > 0.15 && hitSpeed > maxStirImpact) {
+                    maxStirImpact = hitSpeed;
+                  }
                   const imp = 0.66 * rvn;
                   a.vx += imp * nx;
                   a.vy += imp * ny;
@@ -726,6 +752,10 @@ export const TimeGearsViewport: React.FC<TimeGearsViewportProps> = ({
               }
             }
           }
+        }
+
+        if (maxStirImpact > 0.14) {
+          soundEngine.triggerStirringCollision(maxStirImpact, stirWasBlade);
         }
 
         for (let i = 0; i < bellParticles.length; i++) {
@@ -794,7 +824,7 @@ export const TimeGearsViewport: React.FC<TimeGearsViewportProps> = ({
               pendOmega = pushSign * Math.min(6.0, impactSpeed * 0.38);
               plateVibration = 1.0;
               plateHitCooldown = 0.55;
-              soundEngine.triggerStrikingPlate();
+              soundEngine.triggerStrikingPlate(impactSpeed);
             } else {
               pendOmega = 0;
             }

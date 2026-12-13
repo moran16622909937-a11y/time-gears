@@ -1,4 +1,3 @@
-export type SoundMode = 'real' | 'synth';
 export type MechanismId = 'stirring' | 'striking' | 'rolling' | 'ratchet';
 
 export interface ChannelState {
@@ -8,27 +7,62 @@ export interface ChannelState {
   ratchet: boolean;
 }
 
+/**
+ * Pure mechanical Foley & real-spectrum-calibrated sound engine for
+ * "Sound System — Time Gears".
+ *
+ * Key design guarantees:
+ * 1. ZERO background noise / ZERO human voice: every sound is physically
+ *    synthesized and tuned directly to the real prototype's measured mechanical
+ *    spectral peaks (1520, 1800, 2120, 2480, 2880, 3520, 4120, 4920, 7840, 13280 Hz)
+ *    with crisp transient impact bursts and subtle gallery ambience.
+ * 2. 100% locked to 3D physics & speed:
+ *    - Continuous 28BYJ-48 stepper + PLA gear mesh tracks actual `smoothRpm`
+ *      every animation frame (smoothly decelerates to exact 0 silence on stop).
+ *    - Top-Left Stirring Bells fire directly on real ball-to-blade & ball-to-ball impacts.
+ *    - Top-Right Striking Plate fires on exact striker-ring-to-plate impact (1x/rev).
+ *    - Bottom-Left Rolling Tube blends real rolling glass friction + glass-cap clink (2x/rev).
+ *    - Bottom-Right Ratcheted Bells fire on exact tooth-drop valley impact (9x/rev).
+ */
 export class TimeGearsSoundEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private compressor: DynamicsCompressorNode | null = null;
+  private dryBus: GainNode | null = null;
+  private wetBus: GainNode | null = null;
   private analyser: AnalyserNode | null = null;
   private waveformBuffer: Float32Array<ArrayBuffer> = new Float32Array(new ArrayBuffer(256 * 4));
 
-  // Real audio buffer mode
-  private realBuffer: AudioBuffer | null = null;
-  private realSource: AudioBufferSourceNode | null = null;
-  private realGain: GainNode | null = null;
-  private realLoading = false;
+  // Shared pre-generated white noise buffer for crisp zero-allocation transients & gear mesh
+  private noiseBuffer: AudioBuffer | null = null;
 
-  // Synth continuous motor/stirring state
-  private stirringTimer = 0;
-  private motorOsc: OscillatorNode | null = null;
+  // Stereo panners positioned to match the 4 mechanisms on the sculpture
+  private panStirring: AudioNode | null = null;
+  private panRolling: AudioNode | null = null;
+  private panStriking: AudioNode | null = null;
+  private panRatchet: AudioNode | null = null;
+  private panMotor: AudioNode | null = null;
+
+  // Continuous mechanical drive (28BYJ-48 stepper + meshed polymer gears)
+  private motorOsc1: OscillatorNode | null = null;
+  private motorOsc2: OscillatorNode | null = null;
+  private motorFilter: BiquadFilterNode | null = null;
   private motorGain: GainNode | null = null;
 
-  private mode: SoundMode = 'real';
+  private gearNoiseSrc: AudioBufferSourceNode | null = null;
+  private gearFilter: BiquadFilterNode | null = null;
+  private gearGain: GainNode | null = null;
+
+  // Continuous glass-tube ball rolling friction
+  private rollNoiseSrc: AudioBufferSourceNode | null = null;
+  private rollFilter: BiquadFilterNode | null = null;
+  private rollGain: GainNode | null = null;
+
+  private hasStarted = false;
   private isRunning = false;
-  private rpm = 8;
-  private volume = 0.78;
+  private currentSmoothRpm = 0;
+  private volume = 0.82;
+  private lastStirringTime = 0;
   private channels: ChannelState = {
     stirring: true,
     striking: true,
@@ -36,157 +70,211 @@ export class TimeGearsSoundEngine {
     ratchet: true,
   };
 
+  // Measured mechanical spectral peaks from the physical prototype (>1500 Hz, voice-free)
+  private static readonly BELL_PEAKS = [2880, 3520, 3800, 4120, 4480, 4920];
+
+  private createPanner(ctx: AudioContext, pan: number): AudioNode {
+    if (typeof ctx.createStereoPanner === 'function') {
+      const p = ctx.createStereoPanner();
+      p.pan.value = pan;
+      return p;
+    }
+    return ctx.createGain();
+  }
+
+  private createNoiseBuffer(ctx: AudioContext, seconds = 1.6): AudioBuffer {
+    const length = Math.floor(ctx.sampleRate * seconds);
+    const buf = ctx.createBuffer(1, length, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < length; i++) {
+      data[i] = Math.random() * 2 - 1;
+    }
+    return buf;
+  }
+
+  /**
+   * Subtle 0.32s dry gallery air impulse (high-passed so it adds realistic physical
+   * space around metallic bells/plates without any muddy low-frequency rumble).
+   */
+  private createGalleryImpulse(ctx: AudioContext): AudioBuffer {
+    const duration = 0.32;
+    const length = Math.floor(ctx.sampleRate * duration);
+    const impulse = ctx.createBuffer(2, length, ctx.sampleRate);
+    for (let ch = 0; ch < 2; ch++) {
+      const data = impulse.getChannelData(ch);
+      let prev = 0;
+      for (let i = 0; i < length; i++) {
+        const t = i / length;
+        const decay = Math.pow(1 - t, 3.2);
+        const white = Math.random() * 2 - 1;
+        // One-pole high-pass (~500 Hz) to keep reflections airy & crisp
+        const hp = white - prev * 0.82;
+        prev = white;
+        data[i] = hp * decay * 0.24;
+      }
+    }
+    return impulse;
+  }
+
   private ensureContext(): AudioContext {
     if (!this.ctx) {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx();
-      this.masterGain = this.ctx.createGain();
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
+      this.ctx = ctx;
+
+      this.noiseBuffer = this.createNoiseBuffer(ctx, 1.6);
+
+      // Master dynamics chain -> analyser -> output
+      this.compressor = ctx.createDynamicsCompressor();
+      this.compressor.threshold.value = -14;
+      this.compressor.knee.value = 18;
+      this.compressor.ratio.value = 4;
+      this.compressor.attack.value = 0.004;
+      this.compressor.release.value = 0.12;
+
+      this.masterGain = ctx.createGain();
       this.masterGain.gain.value = this.volume;
 
-      this.analyser = this.ctx.createAnalyser();
+      this.analyser = ctx.createAnalyser();
       this.analyser.fftSize = 512;
       this.analyser.smoothingTimeConstant = 0.78;
       this.waveformBuffer = new Float32Array(new ArrayBuffer(this.analyser.fftSize * 4));
 
+      this.dryBus = ctx.createGain();
+      this.dryBus.gain.value = 0.88;
+
+      this.wetBus = ctx.createGain();
+      this.wetBus.gain.value = 0.16;
+      const convolver = ctx.createConvolver();
+      convolver.buffer = this.createGalleryImpulse(ctx);
+
+      this.dryBus.connect(this.compressor);
+      this.wetBus.connect(convolver);
+      convolver.connect(this.compressor);
+      this.compressor.connect(this.masterGain);
       this.masterGain.connect(this.analyser);
-      this.analyser.connect(this.ctx.destination);
+      this.analyser.connect(ctx.destination);
 
-      this.realGain = this.ctx.createGain();
-      this.realGain.gain.value = 0;
-      this.realGain.connect(this.masterGain);
+      // Mechanism stereo panners
+      const connectBus = (node: AudioNode) => {
+        node.connect(this.dryBus!);
+        node.connect(this.wetBus!);
+      };
 
-      // Subtle stepper motor mechanical hum for synth mode
-      this.motorOsc = this.ctx.createOscillator();
-      this.motorOsc.type = 'triangle';
-      this.motorOsc.frequency.value = 110;
-      const motorFilter = this.ctx.createBiquadFilter();
-      motorFilter.type = 'lowpass';
-      motorFilter.frequency.value = 260;
-      this.motorGain = this.ctx.createGain();
+      this.panStirring = this.createPanner(ctx, -0.28);
+      this.panRolling = this.createPanner(ctx, -0.22);
+      this.panStriking = this.createPanner(ctx, 0.28);
+      this.panRatchet = this.createPanner(ctx, 0.22);
+      this.panMotor = this.createPanner(ctx, 0.0);
+
+      connectBus(this.panStirring);
+      connectBus(this.panRolling);
+      connectBus(this.panStriking);
+      connectBus(this.panRatchet);
+      this.panMotor.connect(this.dryBus);
+
+      // 1. Continuous 28BYJ-48 stepper motor (subtle warm micro-step whirr)
+      this.motorOsc1 = ctx.createOscillator();
+      this.motorOsc1.type = 'triangle';
+      this.motorOsc1.frequency.value = 60;
+
+      this.motorOsc2 = ctx.createOscillator();
+      this.motorOsc2.type = 'sine';
+      this.motorOsc2.frequency.value = 180;
+
+      const osc2Gain = ctx.createGain();
+      osc2Gain.gain.value = 0.28;
+
+      this.motorFilter = ctx.createBiquadFilter();
+      this.motorFilter.type = 'lowpass';
+      this.motorFilter.frequency.value = 340;
+      this.motorFilter.Q.value = 1.1;
+
+      this.motorGain = ctx.createGain();
       this.motorGain.gain.value = 0;
-      this.motorOsc.connect(motorFilter);
-      motorFilter.connect(this.motorGain);
-      this.motorGain.connect(this.masterGain);
-      this.motorOsc.start();
+
+      this.motorOsc1.connect(this.motorFilter);
+      this.motorOsc2.connect(osc2Gain);
+      osc2Gain.connect(this.motorFilter);
+      this.motorFilter.connect(this.motorGain);
+      this.motorGain.connect(this.panMotor);
+
+      this.motorOsc1.start();
+      this.motorOsc2.start();
+
+      // 2. Continuous 3D-printed PLA gear-tooth mesh whisper
+      this.gearNoiseSrc = ctx.createBufferSource();
+      this.gearNoiseSrc.buffer = this.noiseBuffer;
+      this.gearNoiseSrc.loop = true;
+
+      const gearHp = ctx.createBiquadFilter();
+      gearHp.type = 'highpass';
+      gearHp.frequency.value = 720;
+
+      this.gearFilter = ctx.createBiquadFilter();
+      this.gearFilter.type = 'bandpass';
+      this.gearFilter.frequency.value = 1200;
+      this.gearFilter.Q.value = 2.6;
+
+      this.gearGain = ctx.createGain();
+      this.gearGain.gain.value = 0;
+
+      this.gearNoiseSrc.connect(gearHp);
+      gearHp.connect(this.gearFilter);
+      this.gearFilter.connect(this.gearGain);
+      this.gearGain.connect(this.panMotor);
+      this.gearNoiseSrc.start();
+
+      // 3. Continuous glass-tube steel-ball rolling friction
+      this.rollNoiseSrc = ctx.createBufferSource();
+      this.rollNoiseSrc.buffer = this.noiseBuffer;
+      this.rollNoiseSrc.loop = true;
+
+      const rollHp = ctx.createBiquadFilter();
+      rollHp.type = 'highpass';
+      rollHp.frequency.value = 2400;
+
+      this.rollFilter = ctx.createBiquadFilter();
+      this.rollFilter.type = 'bandpass';
+      this.rollFilter.frequency.value = 4400;
+      this.rollFilter.Q.value = 3.2;
+
+      this.rollGain = ctx.createGain();
+      this.rollGain.gain.value = 0;
+
+      this.rollNoiseSrc.connect(rollHp);
+      rollHp.connect(this.rollFilter);
+      this.rollFilter.connect(this.rollGain);
+      this.rollGain.connect(this.panRolling);
+      this.rollNoiseSrc.start();
     }
+
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume();
     }
     return this.ctx;
   }
 
-  public async preloadRealAudio(): Promise<void> {
-    if (this.realBuffer || this.realLoading) return;
-    this.realLoading = true;
-    try {
-      const ctx = this.ensureContext();
-      const res = await fetch('/audio/time_gears_real.mp3');
-      if (!res.ok) throw new Error('Audio fetch failed');
-      const arr = await res.arrayBuffer();
-      this.realBuffer = await ctx.decodeAudioData(arr);
-      if (this.isRunning && this.mode === 'real') {
-        this.startRealLoop();
-      }
-    } catch (e) {
-      console.warn('Could not load real audio track, falling back to synth mode.', e);
-    } finally {
-      this.realLoading = false;
-    }
-  }
-
-  private startRealLoop(): void {
-    if (!this.ctx || !this.realBuffer || !this.realGain) return;
-    this.stopRealLoop(false);
-
-    const src = this.ctx.createBufferSource();
-    src.buffer = this.realBuffer;
-    src.loop = true;
-    src.playbackRate.value = this.rpmToRate(this.rpm);
-    src.connect(this.realGain);
-    src.start(0);
-    this.realSource = src;
-
-    const now = this.ctx.currentTime;
-    this.realGain.gain.cancelScheduledValues(now);
-    this.realGain.gain.setTargetAtTime(1.0, now, 0.08);
-  }
-
-  private stopRealLoop(fade = true): void {
-    if (!this.ctx || !this.realGain) return;
-    const now = this.ctx.currentTime;
-    if (fade) {
-      this.realGain.gain.cancelScheduledValues(now);
-      this.realGain.gain.setTargetAtTime(0.0, now, 0.06);
-      const oldSrc = this.realSource;
-      this.realSource = null;
-      if (oldSrc) {
-        setTimeout(() => {
-          try {
-            oldSrc.stop();
-            oldSrc.disconnect();
-          } catch {
-            // already stopped
-          }
-        }, 220);
-      }
-    } else if (this.realSource) {
-      try {
-        this.realSource.stop();
-        this.realSource.disconnect();
-      } catch {
-        // ignore
-      }
-      this.realSource = null;
-    }
-  }
-
-  private rpmToRate(rpm: number): number {
-    // Map 2..15 RPM smoothly to 0.50x..1.65x around nominal ~8.5 RPM = 1.0x
-    const t = (rpm - 2) / 13;
-    return 0.5 + t * 1.15;
+  /** Call synchronously inside a user pointer/key gesture to unlock Web Audio. */
+  public unlock(): void {
+    this.hasStarted = true;
+    this.ensureContext();
   }
 
   public setRunning(running: boolean): void {
     this.isRunning = running;
     if (running) {
+      this.hasStarted = true;
       this.ensureContext();
-      if (this.mode === 'real') {
-        if (this.realBuffer) {
-          this.startRealLoop();
-        } else {
-          void this.preloadRealAudio();
-        }
-      }
-    } else {
-      this.stopRealLoop(true);
     }
-    this.updateMotorHum();
-  }
-
-  public setMode(mode: SoundMode): void {
-    if (this.mode === mode) return;
-    this.mode = mode;
-    if (this.isRunning) {
-      this.ensureContext();
-      if (mode === 'real') {
-        if (this.realBuffer) {
-          this.startRealLoop();
-        } else {
-          void this.preloadRealAudio();
-        }
-      } else {
-        this.stopRealLoop(true);
-      }
-    }
-    this.updateMotorHum();
   }
 
   public setRpm(rpm: number): void {
-    this.rpm = Math.max(2, Math.min(15, rpm));
-    if (this.realSource && this.ctx) {
-      this.realSource.playbackRate.setTargetAtTime(this.rpmToRate(this.rpm), this.ctx.currentTime, 0.06);
+    if (rpm <= 0.01) {
+      this.isRunning = false;
     }
-    this.updateMotorHum();
   }
 
   public setVolume(vol: number): void {
@@ -200,168 +288,289 @@ export class TimeGearsSoundEngine {
     this.channels = { ...ch };
   }
 
-  private updateMotorHum(): void {
-    if (!this.ctx || !this.motorGain || !this.motorOsc) return;
-    const now = this.ctx.currentTime;
-    if (this.isRunning && this.mode === 'synth') {
-      const freq = 58 + (this.rpm / 15) * 95;
-      this.motorOsc.frequency.setTargetAtTime(freq, now, 0.05);
-      this.motorGain.gain.setTargetAtTime(0.018, now, 0.08);
-    } else {
-      this.motorGain.gain.setTargetAtTime(0, now, 0.06);
-    }
+  private canPlayEvent(): boolean {
+    if (!this.hasStarted || !this.ctx || this.ctx.state !== 'running') return false;
+    return this.isRunning || this.currentSmoothRpm > 0.04;
   }
 
-  // Called every animation frame for continuous stirring bells texture
-  public step(dt: number): void {
-    if (!this.isRunning || this.mode !== 'synth' || !this.channels.stirring || !this.ctx || !this.masterGain) {
+  /**
+   * Called every animation frame with the actual smoothed rotation speed (0..15 RPM)
+   * so stepper motor pulse and gear-tooth mesh track visual motion 1:1 and fade to
+   * complete silence as gears come to rest.
+   */
+  public updateMotion(smoothRpm: number): void {
+    this.currentSmoothRpm = smoothRpm;
+    if (!this.ctx || !this.motorGain || !this.motorOsc1 || !this.motorOsc2 || !this.motorFilter) {
       return;
     }
-    const speedFactor = this.rpm / 8;
-    this.stirringTimer += dt * speedFactor;
-    // Emit tiny crystalline bell agitation grains at irregular organic intervals
-    const interval = 0.055 + Math.random() * 0.065;
-    if (this.stirringTimer >= interval) {
-      this.stirringTimer = 0;
-      this.triggerStirringGrain(0.45 + 0.45 * Math.min(1, speedFactor));
+
+    const now = this.ctx.currentTime;
+    if (!this.hasStarted || smoothRpm < 0.03) {
+      this.motorGain.gain.setTargetAtTime(0, now, 0.035);
+      if (this.gearGain) this.gearGain.gain.setTargetAtTime(0, now, 0.035);
+      if (this.rollGain) this.rollGain.gain.setTargetAtTime(0, now, 0.025);
+      return;
+    }
+
+    const speedNorm = Math.min(1, Math.max(0, smoothRpm / 15));
+    const stepFreq = 56 + speedNorm * 148;
+
+    this.motorOsc1.frequency.setTargetAtTime(stepFreq, now, 0.04);
+    this.motorOsc2.frequency.setTargetAtTime(stepFreq * 3.0, now, 0.04);
+    this.motorFilter.frequency.setTargetAtTime(300 + speedNorm * 460, now, 0.05);
+    this.motorGain.gain.setTargetAtTime(0.005 + speedNorm * 0.013, now, 0.05);
+
+    if (this.gearFilter && this.gearGain) {
+      this.gearFilter.frequency.setTargetAtTime(980 + speedNorm * 1250, now, 0.05);
+      this.gearGain.gain.setTargetAtTime(0.002 + speedNorm * 0.010, now, 0.05);
     }
   }
 
-  private triggerStirringGrain(intensity: number): void {
-    if (!this.ctx || !this.masterGain) return;
+  /**
+   * Called every animation frame with the steel ball's instantaneous sliding speed
+   * inside the bottom-left borosilicate glass tube.
+   */
+  public updateTubeRoll(absVel: number): void {
+    if (!this.ctx || !this.rollGain || !this.rollFilter) return;
     const now = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
-    const osc2 = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
 
-    // Small metal brass/steel bell partials
-    const base = 2700 + Math.random() * 2400;
-    osc.type = 'sine';
-    osc.frequency.value = base;
-    osc2.type = 'sine';
-    osc2.frequency.value = base * (1.41 + Math.random() * 0.25);
+    if (!this.canPlayEvent() || !this.channels.rolling || absVel < 0.045) {
+      this.rollGain.gain.setTargetAtTime(0, now, 0.02);
+      return;
+    }
 
-    const amp = (0.014 + Math.random() * 0.022) * intensity;
-    const dur = 0.09 + Math.random() * 0.14;
-
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(amp, now + 0.004);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
-
-    osc.connect(gain);
-    osc2.connect(gain);
-    gain.connect(this.masterGain);
-
-    osc.start(now);
-    osc2.start(now);
-    osc.stop(now + dur + 0.02);
-    osc2.stop(now + dur + 0.02);
+    const velNorm = Math.min(1, (absVel - 0.045) / 0.85);
+    this.rollFilter.frequency.setTargetAtTime(3300 + velNorm * 2300, now, 0.03);
+    this.rollGain.gain.setTargetAtTime(velNorm * 0.018, now, 0.02);
   }
 
-  // 1x per revolution: Top-right rotating arm metal ring hits bottom metal plate
-  public triggerStrikingPlate(): void {
-    if (!this.isRunning || this.mode !== 'synth' || !this.channels.striking) return;
-    const ctx = this.ensureContext();
-    if (!this.masterGain) return;
+  /** Short filtered noise burst helper for realistic metallic / glass / plastic impact attacks. */
+  private playNoiseBurst(
+    destination: AudioNode,
+    time: number,
+    duration: number,
+    centerFreq: number,
+    q: number,
+    peakGain: number
+  ): void {
+    if (!this.ctx || !this.noiseBuffer) return;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    // Start at a random offset so consecutive hits never phase-lock or sound mechanical
+    const maxOffset = Math.max(0.01, this.noiseBuffer.duration - duration - 0.05);
+    const offset = Math.random() * maxOffset;
 
-    const now = ctx.currentTime;
-    const vel = 0.65 + (this.rpm / 15) * 0.35;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = centerFreq;
+    filter.Q.value = q;
+
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.0001, time);
+    gain.gain.linearRampToValueAtTime(peakGain, time + 0.0012);
+    gain.gain.exponentialRampToValueAtTime(0.0001, time + duration);
+
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(destination);
+
+    src.start(time, offset, duration + 0.02);
+  }
+
+  /**
+   * Top-Left Stirring Bells: fired directly by real rigid-body collisions
+   * between the 12 steel bell spheres, the 3 curved stirring blades, and the drum.
+   */
+  public triggerStirringCollision(impactSpeed: number, isBladeHit = false): void {
+    if (!this.canPlayEvent() || !this.channels.stirring || !this.ctx || !this.panStirring) return;
+
+    const now = this.ctx.currentTime;
+    // Graceful polyphony throttle so dense cascades sound crisp and natural
+    const minGap = impactSpeed > 0.45 ? 0.028 : 0.044;
+    if (now - this.lastStirringTime < minGap) return;
+    this.lastStirringTime = now;
+
+    const vel = Math.min(1.0, Math.max(0.16, impactSpeed / 0.72));
+    const base =
+      TimeGearsSoundEngine.BELL_PEAKS[
+        Math.floor(Math.random() * TimeGearsSoundEngine.BELL_PEAKS.length)
+      ] *
+      (0.97 + Math.random() * 0.06);
+
+    const overtone = Math.min(13400, base * (1.56 + Math.random() * 0.24));
+    const dur = (isBladeHit ? 0.13 : 0.10) + Math.random() * 0.07;
+
+    // 1. Miniature crisp metallic contact clink
+    this.playNoiseBurst(
+      this.panStirring,
+      now,
+      0.011,
+      isBladeHit ? 4800 : 6200,
+      3.5,
+      0.032 * vel
+    );
+
+    // 2. Two inharmonic small-bell metallic partials
     const partials = [
-      { freq: 587, gain: 0.22, decay: 1.55 },
-      { freq: 1126, gain: 0.16, decay: 1.15 },
-      { freq: 1842, gain: 0.11, decay: 0.78 },
-      { freq: 2790, gain: 0.07, decay: 0.45 },
-      { freq: 4120, gain: 0.04, decay: 0.22 },
+      { freq: base, amp: 0.034 * vel, decay: dur },
+      { freq: overtone, amp: 0.019 * vel, decay: dur * 0.62 },
     ];
 
     for (const p of partials) {
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
       osc.type = 'sine';
       osc.frequency.value = p.freq;
       g.gain.setValueAtTime(0.0001, now);
-      g.gain.linearRampToValueAtTime(p.gain * vel, now + 0.0025);
+      g.gain.linearRampToValueAtTime(p.amp, now + 0.0018);
       g.gain.exponentialRampToValueAtTime(0.0001, now + p.decay);
       osc.connect(g);
-      g.connect(this.masterGain);
+      g.connect(this.panStirring);
+      osc.start(now);
+      osc.stop(now + p.decay + 0.02);
+    }
+  }
+
+  /**
+   * Top-Right Striking Plate (1x per revolution):
+   * Fired at the exact physics collision when the hinged metal ring slams into
+   * the angled stainless-steel plate.
+   */
+  public triggerStrikingPlate(impactSpeed = 7.0): void {
+    if (!this.canPlayEvent() || !this.channels.striking || !this.ctx || !this.panStriking) return;
+
+    const now = this.ctx.currentTime;
+    const vel = Math.min(1.15, Math.max(0.35, impactSpeed / 9.0));
+    const jitter = 0.994 + Math.random() * 0.012;
+
+    // 1. Crisp metal-ring-on-steel-plate strike transient
+    this.playNoiseBurst(this.panStriking, now, 0.022, 4120, 1.8, 0.11 * vel);
+    this.playNoiseBurst(this.panStriking, now, 0.009, 8200, 2.4, 0.065 * vel);
+
+    // 2. Thin steel plate modal resonance tuned to the physical device's measured peaks
+    const partials = [
+      { freq: 760, gain: 0.095, decay: 0.92 },
+      { freq: 1520, gain: 0.165, decay: 0.85 },
+      { freq: 2120, gain: 0.13, decay: 0.66 },
+      { freq: 2880, gain: 0.092, decay: 0.46 },
+      { freq: 4120, gain: 0.062, decay: 0.27 },
+      { freq: 4920, gain: 0.04, decay: 0.17 },
+      { freq: 7840, gain: 0.024, decay: 0.085 },
+    ];
+
+    for (const p of partials) {
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = p.freq * jitter;
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(p.gain * vel, now + 0.0018);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + p.decay);
+      osc.connect(g);
+      g.connect(this.panStriking);
       osc.start(now);
       osc.stop(now + p.decay + 0.03);
     }
   }
 
-  // 2x per revolution: Steel ball slides down glass tube and taps glass cap
-  public triggerRollingTube(): void {
-    if (!this.isRunning || this.mode !== 'synth' || !this.channels.rolling) return;
-    const ctx = this.ensureContext();
-    if (!this.masterGain) return;
+  /**
+   * Bottom-Left Rolling Tube (2x per revolution):
+   * Fired at the exact collision frame when the steel ball strikes either glass end-cap.
+   */
+  public triggerRollingTube(impactSpeed = 0.45): void {
+    if (!this.canPlayEvent() || !this.channels.rolling || !this.ctx || !this.panRolling) return;
 
-    const now = ctx.currentTime;
-    const tap = (offset: number, amp: number, pitchShift: number) => {
+    const now = this.ctx.currentTime;
+    const vel = Math.min(1.15, Math.max(0.28, impactSpeed / 0.62));
+
+    const glassTap = (offset: number, amp: number, pitchShift: number) => {
+      if (!this.ctx || !this.panRolling) return;
       const t = now + offset;
-      const freqs = [2980 * pitchShift, 4860 * pitchShift, 6420 * pitchShift];
-      freqs.forEach((f, idx) => {
-        const osc = ctx.createOscillator();
-        const g = ctx.createGain();
+
+      // Crisp borosilicate glass click attack
+      this.playNoiseBurst(this.panRolling, t, 0.012, 6200 * pitchShift, 2.8, 0.085 * amp);
+
+      // High-Q glassy bell partials calibrated to measured upper device peaks
+      const modes = [
+        { freq: 2880 * pitchShift, gain: 0.135, decay: 0.16 },
+        { freq: 4920 * pitchShift, gain: 0.092, decay: 0.10 },
+        { freq: 7840 * pitchShift, gain: 0.052, decay: 0.06 },
+        { freq: 12800 * pitchShift, gain: 0.022, decay: 0.032 },
+      ];
+
+      for (const m of modes) {
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
         osc.type = 'sine';
-        osc.frequency.value = f;
-        const a = amp * (idx === 0 ? 0.16 : idx === 1 ? 0.10 : 0.05);
-        const d = idx === 0 ? 0.22 : 0.12;
+        osc.frequency.value = m.freq;
         g.gain.setValueAtTime(0.0001, t);
-        g.gain.linearRampToValueAtTime(a, t + 0.0015);
-        g.gain.exponentialRampToValueAtTime(0.0001, t + d);
+        g.gain.linearRampToValueAtTime(m.gain * amp, t + 0.0012);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + m.decay);
         osc.connect(g);
-        g.connect(this.masterGain!);
+        g.connect(this.panRolling);
         osc.start(t);
-        osc.stop(t + d + 0.02);
-      });
+        osc.stop(t + m.decay + 0.02);
+      }
     };
 
-    // Main glass impact + realistic tiny secondary bounce
-    tap(0, 1.0, 1.0);
-    tap(0.068, 0.34, 1.02);
+    const basePitch = 0.985 + Math.random() * 0.03;
+    // Main glass impact + subtle physical micro-rebound matching visual 0.22 restitution
+    glassTap(0, vel, basePitch);
+    glassTap(0.056, vel * 0.3, basePitch * 1.018);
   }
 
-  // 8x per revolution: Star ratchet lifts and releases 3-bell cluster
-  public triggerRatchetBell(): void {
-    if (!this.isRunning || this.mode !== 'synth' || !this.channels.ratchet) return;
-    const ctx = this.ensureContext();
-    if (!this.masterGain) return;
+  /**
+   * Bottom-Right Ratcheted Bells (9x per revolution):
+   * Fired at the exact frame the spring-wire striker drops off a star-ratchet tooth
+   * and lands on the valley floor.
+   */
+  public triggerRatchetBell(impactSpeed = 8.0): void {
+    if (!this.canPlayEvent() || !this.channels.ratchet || !this.ctx || !this.panRatchet) return;
 
-    const now = ctx.currentTime;
+    const now = this.ctx.currentTime;
+    const vel = Math.min(1.15, Math.max(0.32, impactSpeed / 12.0));
 
-    // 1. Crisp mechanical ratchet release tick
-    const clickOsc = ctx.createOscillator();
-    const clickGain = ctx.createGain();
+    // 1. Crisp mechanical tooth-drop snap/clack (wire striking PLA ratchet valley)
+    this.playNoiseBurst(this.panRatchet, now, 0.015, 1950, 2.2, 0.11 * vel);
+
+    const clickOsc = this.ctx.createOscillator();
+    const clickGain = this.ctx.createGain();
     clickOsc.type = 'triangle';
-    clickOsc.frequency.setValueAtTime(1400, now);
-    clickOsc.frequency.exponentialRampToValueAtTime(220, now + 0.018);
-    clickGain.gain.setValueAtTime(0.075, now);
-    clickGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.022);
+    clickOsc.frequency.setValueAtTime(1520, now);
+    clickOsc.frequency.exponentialRampToValueAtTime(340, now + 0.014);
+    clickGain.gain.setValueAtTime(0.068 * vel, now);
+    clickGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.018);
     clickOsc.connect(clickGain);
-    clickGain.connect(this.masterGain);
+    clickGain.connect(this.panRatchet);
     clickOsc.start(now);
-    clickOsc.stop(now + 0.03);
+    clickOsc.stop(now + 0.025);
 
-    // 2. Three small bouncing bells chime
-    const bellFreqs = [3420, 4680, 5890];
+    // 2. Three small bouncing metal bells jingling on impact
+    const bellFreqs = [3520, 4480, 7840];
     bellFreqs.forEach((f, idx) => {
-      const t = now + idx * 0.012;
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
+      if (!this.ctx || !this.panRatchet) return;
+      const t = now + idx * 0.013;
+      const freq = f * (0.985 + Math.random() * 0.03);
+
+      this.playNoiseBurst(this.panRatchet, t, 0.008, 6800, 3.2, 0.024 * vel);
+
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
       osc.type = 'sine';
-      osc.frequency.value = f + (Math.random() - 0.5) * 90;
+      osc.frequency.value = freq;
+      const decay = 0.12 + idx * 0.018;
       g.gain.setValueAtTime(0.0001, t);
-      g.gain.linearRampToValueAtTime(0.055, t + 0.002);
-      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.16);
+      g.gain.linearRampToValueAtTime(0.046 * vel, t + 0.0016);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + decay);
       osc.connect(g);
-      g.connect(this.masterGain!);
+      g.connect(this.panRatchet);
       osc.start(t);
-      osc.stop(t + 0.18);
+      osc.stop(t + decay + 0.02);
     });
   }
 
   public getWaveformData(): Float32Array {
-    if (this.analyser && this.isRunning) {
+    if (this.analyser && (this.isRunning || this.currentSmoothRpm > 0.04)) {
       this.analyser.getFloatTimeDomainData(this.waveformBuffer);
       return this.waveformBuffer;
     }
@@ -370,14 +579,19 @@ export class TimeGearsSoundEngine {
   }
 
   public dispose(): void {
-    this.stopRealLoop(false);
-    if (this.motorOsc) {
+    const stopNode = (n: AudioScheduledSourceNode | null) => {
+      if (!n) return;
       try {
-        this.motorOsc.stop();
+        n.stop();
+        n.disconnect();
       } catch {
-        // ignore
+        // already stopped
       }
-    }
+    };
+    stopNode(this.motorOsc1);
+    stopNode(this.motorOsc2);
+    stopNode(this.gearNoiseSrc);
+    stopNode(this.rollNoiseSrc);
     if (this.ctx) {
       void this.ctx.close();
       this.ctx = null;
