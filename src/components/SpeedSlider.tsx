@@ -7,24 +7,27 @@ interface SpeedSliderProps {
 }
 
 /**
- * Exact visual implementation of Figma Slide 4:3 - 8 bottom slider:
- * - Track (4114:83): 528x13px, 1px solid #000, radius 15.5px, white fill
- * - Thumb (4114:84): 69x31px, #BFBFBF fill, 1px solid #000, radius 15.5px
- * - 6 grip lines (4114:86..91): 1x13px #D9D9D9 spaced 6px apart
+ * Minimalist solid-fill pill speed slider:
+ * - Light neutral gray rounded track (#EAEAEA)
+ * - Solid black filled progress bar (#000000) with matching rounded corners
+ * - Crisp white vertical indicator line inset near the right edge of the black fill
  */
 export const SpeedSlider: React.FC<SpeedSliderProps> = ({ value, onChange }) => {
   const trackRef = useRef<HTMLDivElement | null>(null);
   const draggingRef = useRef(false);
 
-  const THUMB_W = 69;
+  // Minimum black pill width at value = 0 so the white indicator remains cleanly framed
+  const MIN_FILL_PX = 28;
+  const TICK_OFFSET_FROM_RIGHT = 13; // Center of 3px tick inset ~11.5px from right edge
 
   const updateFromClientX = useCallback(
     (clientX: number) => {
       const el = trackRef.current;
       if (!el) return;
       const rect = el.getBoundingClientRect();
-      const usableWidth = Math.max(1, rect.width - THUMB_W);
-      const raw = (clientX - rect.left - THUMB_W / 2) / usableWidth;
+      const usableWidth = Math.max(1, rect.width - MIN_FILL_PX);
+      const tickZeroX = MIN_FILL_PX - TICK_OFFSET_FROM_RIGHT;
+      const raw = (clientX - rect.left - tickZeroX) / usableWidth;
       const clamped = Math.max(0, Math.min(1, raw));
       onChange(clamped);
     },
@@ -82,19 +85,15 @@ export const SpeedSlider: React.FC<SpeedSliderProps> = ({ value, onChange }) => 
       onPointerCancel={handlePointerUp}
       onKeyDown={handleKeyDown}
     >
-      <div className="s8-slider-track" />
-      <div
-        className="s8-slider-thumb"
-        style={{
-          left: `calc(${value} * (100% - 69px))`,
-        }}
-      >
-        <span className="s8-thumb-groove" />
-        <span className="s8-thumb-groove" />
-        <span className="s8-thumb-groove" />
-        <span className="s8-thumb-groove" />
-        <span className="s8-thumb-groove" />
-        <span className="s8-thumb-groove" />
+      <div className="s8-slider-track">
+        <div
+          className="s8-slider-fill"
+          style={{
+            width: `calc(${MIN_FILL_PX}px + ${value} * (100% - ${MIN_FILL_PX}px))`,
+          }}
+        >
+          <span className="s8-slider-tick" />
+        </div>
       </div>
     </div>
   );

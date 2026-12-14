@@ -43,6 +43,28 @@ export class TimeGearsSoundEngine {
   private panRatchet: AudioNode | null = null;
   private panMotor: AudioNode | null = null;
 
+  // Dedicated isolated analysers for each of the 4 sound mechanisms (zero cross-talk)
+  private mechAnalysers: Record<MechanismId, AnalyserNode | null> = {
+    stirring: null,
+    rolling: null,
+    striking: null,
+    ratchet: null,
+  };
+  private mechBuffers: Record<MechanismId, Float32Array<ArrayBuffer>> = {
+    stirring: new Float32Array(new ArrayBuffer(256 * 4)),
+    rolling: new Float32Array(new ArrayBuffer(256 * 4)),
+    striking: new Float32Array(new ArrayBuffer(256 * 4)),
+    ratchet: new Float32Array(new ArrayBuffer(256 * 4)),
+  };
+  // Brief peak-capture latch per mechanism so ultra-fast <6ms impact transients
+  // are never missed between animation frames
+  private mechPulse: Record<MechanismId, number> = {
+    stirring: 0,
+    rolling: 0,
+    striking: 0,
+    ratchet: 0,
+  };
+
   // Continuous mechanical drive (28BYJ-48 stepper + meshed polymer gears)
   private motorOsc1: OscillatorNode | null = null;
   private motorOsc2: OscillatorNode | null = null;
@@ -157,22 +179,25 @@ export class TimeGearsSoundEngine {
       this.masterGain.connect(this.analyser);
       this.analyser.connect(ctx.destination);
 
-      // Mechanism stereo panners
-      const connectBus = (node: AudioNode) => {
-        node.connect(this.dryBus!);
-        node.connect(this.wetBus!);
+      // Mechanism stereo panners + isolated per-channel analysers
+      const wireMechanism = (id: MechanismId, pan: number): AudioNode => {
+        const panner = this.createPanner(ctx, pan);
+        const an = ctx.createAnalyser();
+        an.fftSize = 256;
+        an.smoothingTimeConstant = 0.0;
+        panner.connect(an);
+        an.connect(this.dryBus!);
+        an.connect(this.wetBus!);
+        this.mechAnalysers[id] = an;
+        this.mechBuffers[id] = new Float32Array(new ArrayBuffer(an.fftSize * 4));
+        return panner;
       };
 
-      this.panStirring = this.createPanner(ctx, -0.28);
-      this.panRolling = this.createPanner(ctx, -0.22);
-      this.panStriking = this.createPanner(ctx, 0.28);
-      this.panRatchet = this.createPanner(ctx, 0.22);
+      this.panStirring = wireMechanism('stirring', -0.28);
+      this.panRolling = wireMechanism('rolling', -0.22);
+      this.panStriking = wireMechanism('striking', 0.28);
+      this.panRatchet = wireMechanism('ratchet', 0.22);
       this.panMotor = this.createPanner(ctx, 0.0);
-
-      connectBus(this.panStirring);
-      connectBus(this.panRolling);
-      connectBus(this.panStriking);
-      connectBus(this.panRatchet);
       this.panMotor.connect(this.dryBus);
 
       // 1. Continuous 28BYJ-48 stepper motor (subtle warm micro-step whirr)
@@ -288,9 +313,12 @@ export class TimeGearsSoundEngine {
     this.channels = { ...ch };
   }
 
-  private canPlayEvent(): boolean {
-    if (!this.hasStarted || !this.ctx || this.ctx.state !== 'running') return false;
-    return this.isRunning || this.currentSmoothRpm > 0.04;
+  private isMechanismActive(): boolean {
+    return this.hasStarted && (this.isRunning || this.currentSmoothRpm > 0.04);
+  }
+
+  private canPlayAudio(): boolean {
+    return this.isMechanismActive() && !!this.ctx && this.ctx.state === 'running';
   }
 
   /**
@@ -334,7 +362,7 @@ export class TimeGearsSoundEngine {
     if (!this.ctx || !this.rollGain || !this.rollFilter) return;
     const now = this.ctx.currentTime;
 
-    if (!this.canPlayEvent() || !this.channels.rolling || absVel < 0.045) {
+    if (!this.canPlayAudio() || !this.channels.rolling || absVel < 0.045) {
       this.rollGain.gain.setTargetAtTime(0, now, 0.02);
       return;
     }
@@ -382,15 +410,19 @@ export class TimeGearsSoundEngine {
    * between the 12 steel bell spheres, the 3 curved stirring blades, and the drum.
    */
   public triggerStirringCollision(impactSpeed: number, isBladeHit = false): void {
-    if (!this.canPlayEvent() || !this.channels.stirring || !this.ctx || !this.panStirring) return;
+    if (!this.isMechanismActive() || !this.channels.stirring) return;
 
-    const now = this.ctx.currentTime;
+    const nowSec = performance.now() / 1000;
     // Graceful polyphony throttle so dense cascades sound crisp and natural
     const minGap = impactSpeed > 0.45 ? 0.028 : 0.044;
-    if (now - this.lastStirringTime < minGap) return;
-    this.lastStirringTime = now;
+    if (nowSec - this.lastStirringTime < minGap) return;
+    this.lastStirringTime = nowSec;
 
     const vel = Math.min(1.0, Math.max(0.16, impactSpeed / 0.72));
+    this.mechPulse.stirring = Math.max(this.mechPulse.stirring, vel * (isBladeHit ? 0.88 : 0.68));
+
+    if (!this.canPlayAudio() || !this.ctx || !this.panStirring) return;
+    const now = this.ctx.currentTime;
     const base =
       TimeGearsSoundEngine.BELL_PEAKS[
         Math.floor(Math.random() * TimeGearsSoundEngine.BELL_PEAKS.length)
@@ -437,10 +469,13 @@ export class TimeGearsSoundEngine {
    * the angled stainless-steel plate.
    */
   public triggerStrikingPlate(impactSpeed = 7.0): void {
-    if (!this.canPlayEvent() || !this.channels.striking || !this.ctx || !this.panStriking) return;
+    if (!this.isMechanismActive() || !this.channels.striking) return;
 
-    const now = this.ctx.currentTime;
     const vel = Math.min(1.15, Math.max(0.35, impactSpeed / 9.0));
+    this.mechPulse.striking = Math.max(this.mechPulse.striking, Math.min(1, vel * 0.92));
+
+    if (!this.canPlayAudio() || !this.ctx || !this.panStriking) return;
+    const now = this.ctx.currentTime;
     const jitter = 0.994 + Math.random() * 0.012;
 
     // 1. Crisp metal-ring-on-steel-plate strike transient
@@ -478,10 +513,13 @@ export class TimeGearsSoundEngine {
    * Fired at the exact collision frame when the steel ball strikes either glass end-cap.
    */
   public triggerRollingTube(impactSpeed = 0.45): void {
-    if (!this.canPlayEvent() || !this.channels.rolling || !this.ctx || !this.panRolling) return;
+    if (!this.isMechanismActive() || !this.channels.rolling) return;
 
-    const now = this.ctx.currentTime;
     const vel = Math.min(1.15, Math.max(0.28, impactSpeed / 0.62));
+    this.mechPulse.rolling = Math.max(this.mechPulse.rolling, Math.min(1, vel * 0.88));
+
+    if (!this.canPlayAudio() || !this.ctx || !this.panRolling) return;
+    const now = this.ctx.currentTime;
 
     const glassTap = (offset: number, amp: number, pitchShift: number) => {
       if (!this.ctx || !this.panRolling) return;
@@ -525,10 +563,13 @@ export class TimeGearsSoundEngine {
    * and lands on the valley floor.
    */
   public triggerRatchetBell(impactSpeed = 8.0): void {
-    if (!this.canPlayEvent() || !this.channels.ratchet || !this.ctx || !this.panRatchet) return;
+    if (!this.isMechanismActive() || !this.channels.ratchet) return;
 
-    const now = this.ctx.currentTime;
     const vel = Math.min(1.15, Math.max(0.32, impactSpeed / 12.0));
+    this.mechPulse.ratchet = Math.max(this.mechPulse.ratchet, Math.min(1, vel * 0.85));
+
+    if (!this.canPlayAudio() || !this.ctx || !this.panRatchet) return;
+    const now = this.ctx.currentTime;
 
     // 1. Crisp mechanical tooth-drop snap/clack (wire striking PLA ratchet valley)
     this.playNoiseBurst(this.panRatchet, now, 0.015, 1950, 2.2, 0.11 * vel);
@@ -567,6 +608,37 @@ export class TimeGearsSoundEngine {
       osc.start(t);
       osc.stop(t + decay + 0.02);
     });
+  }
+
+  public getCurrentSmoothRpm(): number {
+    return this.currentSmoothRpm;
+  }
+
+  /**
+   * Returns isolated real-time instantaneous audio peak and RMS (0..1) for a single
+   * mechanism channel, combining live AnalyserNode audio with a sub-frame transient
+   * peak latch so fast metallic clicks are never dropped between animation frames.
+   */
+  public getMechanismLevel(id: MechanismId): { peak: number; rms: number } {
+    const pulse = this.mechPulse[id];
+    // Rapidly release latched transient so subsequent frames follow true AnalyserNode decay
+    this.mechPulse[id] = pulse > 0.005 ? pulse * 0.42 : 0;
+
+    const an = this.mechAnalysers[id];
+    if (!an || !this.ctx || this.ctx.state !== 'running') {
+      return { peak: pulse, rms: pulse * 0.45 };
+    }
+    const buf = this.mechBuffers[id];
+    an.getFloatTimeDomainData(buf);
+    let peak = 0;
+    let sumSq = 0;
+    for (let i = 0; i < buf.length; i++) {
+      const a = Math.abs(buf[i]);
+      if (a > peak) peak = a;
+      sumSq += a * a;
+    }
+    const rms = Math.sqrt(sumSq / buf.length);
+    return { peak: Math.max(peak, pulse * 0.45), rms };
   }
 
   public getWaveformData(): Float32Array {
